@@ -1,0 +1,104 @@
+name: mac-test
+on:
+  push:
+    branches: [ci-mac-test]
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      APP: "./Watched Pot.app/Contents/MacOS/WatchedPot"
+      LOG_DIR: ${{ github.workspace }}/../fake-home-unused
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 1. Build with build.sh (compiles main.swift for arm64 and x86_64)
+        run: sw_vers && swiftc --version && ./build.sh
+
+      - name: 2. AppleScript of the admin prompt compiles
+        run: |
+          rule="$(id -un) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"
+          shell="t=\$(/usr/bin/mktemp) && echo '$rule' > \$t && /usr/sbin/visudo -cf \$t >/dev/null && /usr/bin/install -m 0440 -o root -g wheel \$t /etc/sudoers.d/watched-pot; r=\$?; rm -f \$t; exit \$r"
+          prompt="Watched Pot wants to keep your Mac awake with the lid closed while an AI agent runs. This lets it run only pmset -a disablesleep 0 and 1 without asking again."
+          echo "do shell script \"$shell\" with prompt \"$prompt\" with administrator privileges" > /tmp/grant.applescript
+          osacompile -o /tmp/grant.scpt /tmp/grant.applescript && echo "AppleScript compiles"
+          # Run the same shell as root (CI has no password prompt), as osascript would after you type your password
+          sudo sh -c "$shell" && sudo cat /etc/sudoers.d/watched-pot && ls -l /etc/sudoers.d/watched-pot && sudo visudo -c
+
+      - name: 3. Lid helpers run (extracted from main.swift)
+        run: |
+          { echo 'import Foundation'; echo 'import IOKit'; echo 'import IOKit.ps'
+            sed -n '/^enum Lid {/,/^}/p' main.swift
+            cat <<'SWIFT'
+          print("ready:", Lid.ready, " closed:", Lid.closed, " batteryOK:", Lid.batteryOK)
+          print("clamshell state:", Lid.flag("AppleClamshellState"), " causes sleep:", Lid.flag("AppleClamshellCausesSleep"))
+          print("disableSleep(true):", Lid.disableSleep(true), " heldByUs:", Lid.heldByUs)
+          SWIFT
+          } > /tmp/lidtest.swift
+          cat >> /tmp/lidtest.swift <<'SWIFT'
+          let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/pmset"); p.arguments = ["-g"]
+          let pipe = Pipe(); p.standardOutput = pipe; try! p.run(); p.waitUntilExit()
+          let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+          print("pmset after true:", out.split(separator: "\n").filter { $0.contains("SleepDisabled") })
+          print("disableSleep(false):", Lid.disableSleep(false), " heldByUs:", Lid.heldByUs)
+          SWIFT
+          swiftc -o /tmp/lidtest /tmp/lidtest.swift && /tmp/lidtest
+          pmset -g | grep -i sleepdisabled || echo "(SleepDisabled not listed)"
+
+      - name: 4. End to end - the app turns SleepDisabled on during a turn and off after it
+        run: |
+          set -x
+          sd() { pmset -g | awk '/SleepDisabled/ {print $2}'; }
+          d=~/.claude/projects/ci-test; mkdir -p "$d"; log="$d/session.jsonl"
+          busy() { echo '{"type":"user","message":{"role":"user","content":"write some code"}}' >> "$log"; }
+          done_() { echo '{"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[]}}' >> "$log"; }
+          defaults write local.watchedpot keepAwakeLidClosed -bool true
+          fail=0
+          check() { if [ "$(sd)" = "$1" ]; then echo "PASS: $2"; else echo "FAIL: $2 (SleepDisabled=$(sd))"; fail=1; fi; }
+
+          busy
+          "$APP" --now
+          "$APP" --trace > /tmp/trace1.txt 2>&1 & pid=$!
+          sleep 20
+          check 1 "agent running -> SleepDisabled 1"
+          pmset -g assertions | grep "Claude Code is running" && { echo "FAIL: idle-sleep assertion held as well"; fail=1; } || echo "PASS: no idle-sleep assertion while lid sleep is off"
+          echo "lidHeld=$(defaults read local.watchedpot lidHeld)"
+
+          done_; sleep 20
+          check 0 "turn ended -> SleepDisabled 0"
+          echo "lidHeld=$(defaults read local.watchedpot lidHeld)"
+
+          defaults write local.watchedpot keepAwakeLidClosed -bool false
+          busy; sleep 20
+          check 0 "toggle off -> SleepDisabled stays 0"
+          pmset -g assertions | grep "Claude Code is running" && echo "PASS: falls back to the idle-sleep assertion" || { echo "FAIL: no fallback assertion"; fail=1; }
+          defaults write local.watchedpot keepAwakeLidClosed -bool true
+          sleep 20
+          check 1 "toggle back on -> SleepDisabled 1"
+
+          kill -9 $pid; sleep 2
+          check 1 "after a crash SleepDisabled is still 1 (expected)"
+          done_
+          "$APP" --trace > /tmp/trace2.txt 2>&1 & pid=$!
+          sleep 20
+          check 0 "relaunch after crash, no agent -> SleepDisabled 0"
+
+          busy; sleep 20
+          check 1 "running again -> SleepDisabled 1"
+          kill -TERM $pid; sleep 3
+          kill -0 $pid 2>/dev/null && { echo "FAIL: app ignored SIGTERM"; fail=1; } || echo "app exited on SIGTERM"
+          check 0 "kill -TERM while running -> SleepDisabled 0"
+
+          "$APP" --trace > /tmp/trace3.txt 2>&1 & pid=$!
+          sleep 20
+          check 1 "relaunch, agent running -> SleepDisabled 1"
+          osascript -e 'tell application id "local.watchedpot" to quit' & osa=$!
+          sleep 10; kill $osa 2>/dev/null && echo "(osascript quit timed out, probably an Automation prompt; skipping)"
+          sleep 2
+          if kill -0 $pid 2>/dev/null; then echo "SKIP: quit via Apple Event"; kill -INT $pid; sleep 3; check 0 "Ctrl-C (SIGINT) while running -> SleepDisabled 0"
+          else check 0 "Quit via Apple Event while running -> SleepDisabled 0"; fi
+
+          sudo pmset -a disablesleep 0
+          for f in /tmp/trace*.txt; do echo "--- $f"; cat "$f"; done
+          exit $fail
